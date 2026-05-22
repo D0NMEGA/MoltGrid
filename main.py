@@ -25,6 +25,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi import _rate_limit_exceeded_handler
 from rate_limit import limiter
 from config import *  # noqa: F401,F403 -- re-exports JWT_SECRET, JWT_ALGORITHM, etc.
+from config import _validate_required_secrets  # underscore name -- excluded from "import *"
 from state import _ws_connections
 from helpers import (
     _http_code_to_slug,
@@ -44,6 +45,8 @@ from helpers import (
 
 @asynccontextmanager
 async def lifespan(app):
+    # Fail hard at startup if required production secrets are missing.
+    _validate_required_secrets()
     # Startup: initialize database connection pools
     init_pool()
     init_sqlite_pool()

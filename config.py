@@ -122,3 +122,28 @@ ASYNCPG_COMMAND_TIMEOUT = int(os.getenv("ASYNCPG_COMMAND_TIMEOUT", "30"))
 # IP-based auth rate limiting (brute-force protection)
 AUTH_RATE_LIMIT_MAX = 10      # max attempts per window
 AUTH_RATE_LIMIT_WINDOW = 300  # 5-minute window (seconds)
+
+
+def _validate_required_secrets() -> None:
+    """Fail hard at startup if critical secrets are missing in production.
+
+    Called from the main.py lifespan hook (after the event loop starts, before
+    requests are served). Skipped automatically in pytest and test-database
+    environments so CI and local test runs are not blocked.
+    """
+    is_test = (
+        bool(os.getenv("PYTEST_CURRENT_TEST"))
+        or "test" in os.getenv("MOLTGRID_DB", "").lower()
+    )
+    if is_test:
+        return
+    errors = []
+    if not os.getenv("JWT_SECRET"):
+        errors.append("JWT_SECRET not set -- multi-worker token verification will fail (each worker mints its own ephemeral key)")
+    if os.getenv("STRIPE_SECRET_KEY") and not os.getenv("STRIPE_WEBHOOK_SECRET"):
+        errors.append("STRIPE_WEBHOOK_SECRET not set -- Stripe webhook events would bypass signature verification")
+    if errors:
+        raise RuntimeError(
+            "STARTUP FAILURE -- missing required secrets:\n"
+            + "\n".join(f"  - {e}" for e in errors)
+        )
