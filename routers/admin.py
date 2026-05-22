@@ -6,6 +6,7 @@ import time
 import hashlib
 import secrets
 import hmac as _hmac
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -30,26 +31,34 @@ _admin_lockout: dict[str, list[float]] = {}
 _ADMIN_LOCKOUT_MAX = 5
 _ADMIN_LOCKOUT_WINDOW = 900  # 15 minutes in seconds
 
+# Intra-worker thread safety for the _admin_lockout read-modify-write.
+# NOTE: like the auth rate limiter, this does NOT cover cross-worker bypass --
+# each of the 4 Uvicorn workers has its own _admin_lockout dict. Cross-worker
+# correctness would require a Redis-backed counter and is out of scope.
+_admin_lockout_lock = threading.Lock()
+
 
 def _check_admin_lockout(request):
-    """Block admin login if IP has 5+ failures in 15 minutes."""
+    """Block admin login if IP has 5+ failures in 15 minutes (intra-worker safe)."""
     ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else "unknown")
     now = _time.time()
-    attempts = _admin_lockout.get(ip, [])
-    attempts = [t for t in attempts if now - t < _ADMIN_LOCKOUT_WINDOW]
-    _admin_lockout[ip] = attempts
-    if len(attempts) >= _ADMIN_LOCKOUT_MAX:
-        raise HTTPException(429, "Too many failed login attempts. Try again later.")
+    with _admin_lockout_lock:
+        attempts = _admin_lockout.get(ip, [])
+        attempts = [t for t in attempts if now - t < _ADMIN_LOCKOUT_WINDOW]
+        _admin_lockout[ip] = attempts
+        if len(attempts) >= _ADMIN_LOCKOUT_MAX:
+            raise HTTPException(429, "Too many failed login attempts. Try again later.")
 
 
 def _record_admin_failure(request):
-    """Record a failed admin login attempt."""
+    """Record a failed admin login attempt (intra-worker safe)."""
     ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else "unknown")
     now = _time.time()
-    attempts = _admin_lockout.get(ip, [])
-    attempts = [t for t in attempts if now - t < _ADMIN_LOCKOUT_WINDOW]
-    attempts.append(now)
-    _admin_lockout[ip] = attempts
+    with _admin_lockout_lock:
+        attempts = _admin_lockout.get(ip, [])
+        attempts = [t for t in attempts if now - t < _ADMIN_LOCKOUT_WINDOW]
+        attempts.append(now)
+        _admin_lockout[ip] = attempts
 
 router = APIRouter()
 
