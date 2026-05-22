@@ -124,6 +124,15 @@ async def stripe_webhook(request: Request):
         except Exception as e:
             raise HTTPException(400, f"Webhook error: {e}")
     else:
+        # STRIPE_WEBHOOK_SECRET is not set.
+        # If Stripe is otherwise configured (STRIPE_SECRET_KEY present) this is a
+        # misconfiguration -- the startup validator (_validate_required_secrets)
+        # should already have prevented boot. Reject unsigned events here as a
+        # belt-and-suspenders defence so a webhook is never processed unverified.
+        if STRIPE_SECRET_KEY:
+            logger.error("Stripe webhook received but STRIPE_WEBHOOK_SECRET is not set -- rejecting unsigned event")
+            raise HTTPException(500, "Webhook secret not configured -- rejecting unsigned event")
+        # No Stripe configured at all -- parse as JSON so local dev/test still works.
         try:
             event = json.loads(payload)
         except (json.JSONDecodeError, ValueError):
