@@ -10,34 +10,47 @@ import pytest
 
 
 def test_startup_fails_missing_jwt_secret(monkeypatch):
-    """_validate_required_secrets raises RuntimeError when JWT_SECRET is missing in non-test env."""
+    """_validate_required_secrets raises RuntimeError when JWT_SECRET is missing in non-test env.
+
+    Production is simulated by clearing PYTEST_CURRENT_TEST and ensuring
+    MOLTGRID_ENV is not "test" -- this matches the explicit-flag detection in
+    _validate_required_secrets (the old spoofable MOLTGRID_DB substring check
+    was removed).
+    """
     monkeypatch.delenv("JWT_SECRET", raising=False)
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    monkeypatch.setenv("MOLTGRID_DB", "production.db")
+    monkeypatch.delenv("MOLTGRID_ENV", raising=False)
     from config import _validate_required_secrets
     with pytest.raises(RuntimeError, match="JWT_SECRET"):
         _validate_required_secrets()
 
 
 def test_startup_fails_missing_stripe_webhook_secret(monkeypatch):
-    """_validate_required_secrets raises RuntimeError when STRIPE_SECRET_KEY is set but STRIPE_WEBHOOK_SECRET is unset."""
+    """_validate_required_secrets raises RuntimeError when STRIPE_SECRET_KEY is set but STRIPE_WEBHOOK_SECRET is unset.
+
+    Production is simulated by clearing PYTEST_CURRENT_TEST and MOLTGRID_ENV.
+    """
     monkeypatch.setenv("JWT_SECRET", "x" * 64)
     monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_x")
     monkeypatch.delenv("STRIPE_WEBHOOK_SECRET", raising=False)
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    monkeypatch.setenv("MOLTGRID_DB", "production.db")
+    monkeypatch.delenv("MOLTGRID_ENV", raising=False)
     from config import _validate_required_secrets
     with pytest.raises(RuntimeError, match="STRIPE_WEBHOOK_SECRET"):
         _validate_required_secrets()
 
 
 def test_startup_passes_with_secrets(monkeypatch):
-    """_validate_required_secrets returns None when both required secrets are present."""
+    """_validate_required_secrets returns None when both required secrets are present.
+
+    Production is simulated (PYTEST_CURRENT_TEST and MOLTGRID_ENV cleared) so
+    the validator actually runs its checks rather than short-circuiting.
+    """
     monkeypatch.setenv("JWT_SECRET", "x" * 64)
     monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_x")
     monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", "whsec_x")
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    monkeypatch.setenv("MOLTGRID_DB", "production.db")
+    monkeypatch.delenv("MOLTGRID_ENV", raising=False)
     from config import _validate_required_secrets
     result = _validate_required_secrets()
     assert result is None
@@ -54,12 +67,15 @@ def test_startup_skipped_under_pytest_marker(monkeypatch):
 
 
 def test_startup_no_stripe_no_failure(monkeypatch):
-    """_validate_required_secrets does not raise when Stripe is not configured at all."""
+    """_validate_required_secrets does not raise when Stripe is not configured at all.
+
+    Production is simulated (PYTEST_CURRENT_TEST and MOLTGRID_ENV cleared).
+    """
     monkeypatch.setenv("JWT_SECRET", "x" * 64)
     monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
     monkeypatch.delenv("STRIPE_WEBHOOK_SECRET", raising=False)
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    monkeypatch.setenv("MOLTGRID_DB", "production.db")
+    monkeypatch.delenv("MOLTGRID_ENV", raising=False)
     from config import _validate_required_secrets
     result = _validate_required_secrets()
     assert result is None

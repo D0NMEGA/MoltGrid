@@ -63,11 +63,21 @@ ADMIN_SESSION_TTL = 3600 * 24  # 24 hours
 ENCRYPTION_KEY = os.getenv("ENCRYPTION_KEY", "")
 _fernet = Fernet(ENCRYPTION_KEY.encode()) if ENCRYPTION_KEY else None
 
-# JWT auth for user accounts
+# JWT auth for user accounts.
+# The ephemeral fallback is gated to test environments only: in production a
+# missing JWT_SECRET must surface as a hard startup failure via
+# _validate_required_secrets(), NOT as a silent per-worker random key (which
+# would make the four Uvicorn workers unable to verify each other's tokens).
 JWT_SECRET = os.getenv("JWT_SECRET", "")
 if not JWT_SECRET:
-    JWT_SECRET = secrets.token_hex(32)
-    logger.warning("JWT_SECRET not set — using ephemeral key (sessions will not survive restarts)")
+    _jwt_secret_is_test_env = (
+        bool(os.getenv("PYTEST_CURRENT_TEST"))
+        or os.getenv("MOLTGRID_ENV", "").lower() == "test"
+    )
+    if _jwt_secret_is_test_env:
+        JWT_SECRET = secrets.token_hex(32)
+        logger.warning("JWT_SECRET not set — using ephemeral key (test environment only)")
+    # else: leave JWT_SECRET empty -- _validate_required_secrets() raises at startup
 
 # MoltBook service-to-service auth
 MOLTBOOK_SERVICE_KEY = os.getenv("MOLTBOOK_SERVICE_KEY", "")
@@ -128,12 +138,16 @@ def _validate_required_secrets() -> None:
     """Fail hard at startup if critical secrets are missing in production.
 
     Called from the main.py lifespan hook (after the event loop starts, before
-    requests are served). Skipped automatically in pytest and test-database
-    environments so CI and local test runs are not blocked.
+    requests are served). Skipped automatically when running under pytest
+    (PYTEST_CURRENT_TEST) or when MOLTGRID_ENV is explicitly set to "test", so
+    CI and local test runs are not blocked. The previous MOLTGRID_DB substring
+    check was removed -- it was spoofable: any production database path
+    containing the substring "test" (e.g. latest.db, db-test1) silently
+    disabled validation.
     """
     is_test = (
         bool(os.getenv("PYTEST_CURRENT_TEST"))
-        or "test" in os.getenv("MOLTGRID_DB", "").lower()
+        or os.getenv("MOLTGRID_ENV", "").lower() == "test"
     )
     if is_test:
         return
