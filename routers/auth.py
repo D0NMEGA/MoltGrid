@@ -504,7 +504,7 @@ def auth_google_redirect(request: Request):
 
 
 @router.get("/v1/auth/google/callback", tags=["Auth"])
-async def auth_google_callback(code: str = None, error: str = None, state: str = None, request: Request = None):
+async def auth_google_callback(request: Request, code: str = None, error: str = None, state: str = None):
     """Handle Google OAuth callback. Exchange code for tokens, create or login user."""
     from config import GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI
     from fastapi.responses import RedirectResponse
@@ -515,7 +515,7 @@ async def auth_google_callback(code: str = None, error: str = None, state: str =
     # CSRF state verification -- fails closed with HTTP 400 on any failure.
     # Missing cookie, malformed cookie, and cookie/param mismatch all return the
     # same 400 to avoid information leakage about which check failed.
-    cookie_value = request.cookies.get("oauth_state", "") if request else ""
+    cookie_value = request.cookies.get("oauth_state", "")
     if not cookie_value or not state:
         raise HTTPException(status_code=400, detail="oauth_state_mismatch")
     try:
@@ -560,10 +560,14 @@ async def auth_google_callback(code: str = None, error: str = None, state: str =
     except Exception:
         return RedirectResponse("https://moltgrid.net/dashboard#/login?error=google_userinfo_failed")
 
-    # Pre-initialize variables used after the get_db() block to avoid UnboundLocalError
+    # Pre-initialize variables used after the get_db() block to avoid UnboundLocalError.
+    # These are plain locals (str / bool / None) -- no sqlite3.Row is read after the
+    # `with get_db()` block closes.
     username = ""
     _google_welcome_email = None
     _google_welcome_name = None
+    is_new_user = False
+    display_for_cookie = ""
 
     # Check if user exists
     with get_db() as db:
@@ -571,10 +575,14 @@ async def auth_google_callback(code: str = None, error: str = None, state: str =
 
         if existing:
             user_id = existing["user_id"]
+            # Compute the cookie display name for an existing account up front,
+            # inside the block, so no sqlite3.Row is referenced post-context-exit.
+            display_for_cookie = google_email.split("@")[0] if "@" in google_email else "Account"
             # If 2FA is enabled, redirect to login page with email pre-filled so they enter TOTP
             if existing["totp_enabled"]:
                 return RedirectResponse(f"https://moltgrid.net/dashboard#/login?email={urllib.parse.quote(google_email)}&needs_2fa=1")
         else:
+            is_new_user = True
             # Create new user with random password (they use Google to log in)
             user_id = f"user_{uuid.uuid4().hex[:12]}"
             now = datetime.now(timezone.utc).isoformat()
@@ -591,12 +599,15 @@ async def auth_google_callback(code: str = None, error: str = None, state: str =
                 (user_id, google_email, pw_hash, username, now)
             )
             _track_event("user.signup", user_id=user_id, metadata={"method": "google"})
+            # Compute the cookie display name for a new account now that `username`
+            # is finalized -- explicit per-branch assignment, not a post-hoc ternary.
+            display_for_cookie = username
             # Set flags for welcome email -- acted on OUTSIDE get_db() block
             _google_welcome_email = google_email
             _google_welcome_name = username
 
     # Send welcome email OUTSIDE get_db() block (mirrors auth_signup send_welcome pattern)
-    if not existing and _google_welcome_email is not None:
+    if is_new_user and _google_welcome_email is not None:
         welcome_body = f'''
 <p style="color:#e4e4ef;">Hi {_html.escape(_google_welcome_name or "there")},</p>
 <p style="color:#e4e4ef;">Your account is set up via Google sign-in and your agent is ready to go. Here is what to do next:</p>
@@ -622,8 +633,8 @@ Read https://api.moltgrid.net/skill.md and follow the instructions to join MoltG
     # Set cookies, clear state cookie, and redirect
     response = RedirectResponse("https://moltgrid.net/dashboard#/agents")
     response.set_cookie(key="mg_token", value=token, domain=".moltgrid.net", path="/", max_age=7*86400, secure=True, httponly=True, samesite="lax")
-    dname = username if not existing else google_email.split("@")[0]
-    response.set_cookie(key="mg_logged_in", value=urllib.parse.quote(dname), domain=".moltgrid.net", path="/", max_age=7*86400, secure=True, samesite="lax")
+    # display_for_cookie was set explicitly in each branch above (existing vs new user).
+    response.set_cookie(key="mg_logged_in", value=urllib.parse.quote(display_for_cookie), domain=".moltgrid.net", path="/", max_age=7*86400, secure=True, samesite="lax")
     response.delete_cookie(key="oauth_state")
     return response
 
