@@ -51,7 +51,7 @@ from config import (
     AUTH_RATE_LIMIT_MAX, AUTH_RATE_LIMIT_WINDOW,
     logger,
 )
-from state import _ws_connections, _auth_rate_limits, _embed_model, _embed_lock
+from state import _ws_connections, _auth_rate_limits, _auth_rate_limits_lock, _embed_model, _embed_lock
 from db import get_db, get_standalone_conn, DB_PATH, DB_BACKEND
 
 
@@ -96,17 +96,22 @@ def _http_code_to_slug(status: int) -> str:
     }.get(status, f"http_{status}")
 
 def _check_auth_rate_limit(request: "Request"):
-    """Block auth attempts if IP exceeds 10 requests per 5 minutes."""
+    """Block auth attempts if IP exceeds 10 requests per 5 minutes.
+
+    The read-modify-write below is wrapped in _auth_rate_limits_lock so two
+    concurrent threadpool threads cannot both pass the check on the same IP.
+    """
     ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else "unknown")
     if ip == "testclient":
         return  # skip rate limiting in test environment
     now = time.time()
-    attempts = _auth_rate_limits.get(ip, [])
-    attempts = [t for t in attempts if now - t < AUTH_RATE_LIMIT_WINDOW]
-    if len(attempts) >= AUTH_RATE_LIMIT_MAX:
-        raise HTTPException(429, "Too many authentication attempts. Try again in a few minutes.")
-    attempts.append(now)
-    _auth_rate_limits[ip] = attempts
+    with _auth_rate_limits_lock:
+        attempts = _auth_rate_limits.get(ip, [])
+        attempts = [t for t in attempts if now - t < AUTH_RATE_LIMIT_WINDOW]
+        if len(attempts) >= AUTH_RATE_LIMIT_MAX:
+            raise HTTPException(429, "Too many authentication attempts. Try again in a few minutes.")
+        attempts.append(now)
+        _auth_rate_limits[ip] = attempts
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -317,11 +322,11 @@ def _verify_turnstile(token: Optional[str]):
     if not token:
         raise HTTPException(400, "CAPTCHA verification required")
     try:
-        ts_resp = httpx.post(
-            "https://challenges.cloudflare.com/turnstile/v0/siteverify",
-            data={"secret": TURNSTILE_SECRET_KEY, "response": token},
-            timeout=10,
-        )
+        with httpx.Client(timeout=10) as client:
+            ts_resp = client.post(
+                "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+                data={"secret": TURNSTILE_SECRET_KEY, "response": token},
+            )
         if not ts_resp.json().get("success"):
             raise HTTPException(400, "CAPTCHA verification failed")
     except httpx.HTTPError:

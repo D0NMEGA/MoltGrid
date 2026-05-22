@@ -20,3 +20,9 @@ _embed_lock = threading.Lock()
 
 # IP-based auth rate limiting: ip -> [timestamps]
 _auth_rate_limits: dict = {}
+# Intra-worker thread safety for the auth rate-limit read-modify-write.
+# NOTE: this lock does NOT protect against cross-worker bypass -- the 4 Uvicorn
+# worker processes each have their own _auth_rate_limits dict, so two requests
+# landing on different workers each see their own counter. Cross-worker
+# correctness requires a Redis INCR-based limiter and is out of scope for this phase.
+_auth_rate_limits_lock = threading.Lock()
