@@ -68,8 +68,10 @@ def test_oauth_csrf_state_mismatch(client):
         follow_redirects=False,
     )
     assert resp.status_code == 400, f"Expected 400, got {resp.status_code}: {resp.text}"
-    assert resp.json().get("detail") == "oauth_state_mismatch", (
-        f"Expected detail='oauth_state_mismatch', got: {resp.json()}"
+    # The app uses a custom error envelope: HTTPException.detail maps to response["message"]
+    body = resp.json()
+    assert body.get("message") == "oauth_state_mismatch" or body.get("detail") == "oauth_state_mismatch", (
+        f"Expected message/detail='oauth_state_mismatch', got: {body}"
     )
 
 
@@ -87,8 +89,10 @@ def test_oauth_csrf_no_cookie(client):
         follow_redirects=False,
     )
     assert resp.status_code == 400, f"Expected 400, got {resp.status_code}: {resp.text}"
-    assert resp.json().get("detail") == "oauth_state_mismatch", (
-        f"Expected detail='oauth_state_mismatch', got: {resp.json()}"
+    # The app uses a custom error envelope: HTTPException.detail maps to response["message"]
+    body = resp.json()
+    assert body.get("message") == "oauth_state_mismatch" or body.get("detail") == "oauth_state_mismatch", (
+        f"Expected message/detail='oauth_state_mismatch', got: {body}"
     )
 
 

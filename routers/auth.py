@@ -3,6 +3,7 @@
 import json
 import uuid
 import hashlib
+import hmac
 import html as _html
 from datetime import datetime, timezone, timedelta
 from typing import Optional
@@ -13,7 +14,7 @@ import bcrypt as _bcrypt
 from fastapi import APIRouter, HTTPException, Depends, Response, Request
 
 from config import (
-    JWT_EXPIRY_DAYS, TIER_LIMITS,
+    JWT_EXPIRY_DAYS, TIER_LIMITS, JWT_SECRET,
     logger,
 )
 from db import get_db
@@ -479,6 +480,7 @@ def auth_google_redirect(request: Request):
     if not GOOGLE_CLIENT_ID:
         raise HTTPException(503, "Google OAuth not configured")
     state = secrets.token_hex(16)
+    mac = hmac.new(JWT_SECRET.encode(), state.encode(), hashlib.sha256).hexdigest()
     params = urllib.parse.urlencode({
         "client_id": GOOGLE_CLIENT_ID,
         "redirect_uri": GOOGLE_REDIRECT_URI,
@@ -489,11 +491,20 @@ def auth_google_redirect(request: Request):
         "prompt": "consent",
     })
     from fastapi.responses import RedirectResponse
-    return RedirectResponse(f"https://accounts.google.com/o/oauth2/v2/auth?{params}")
+    resp = RedirectResponse(f"https://accounts.google.com/o/oauth2/v2/auth?{params}")
+    resp.set_cookie(
+        key="oauth_state",
+        value=f"{state}.{mac}",
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        max_age=600,
+    )
+    return resp
 
 
 @router.get("/v1/auth/google/callback", tags=["Auth"])
-def auth_google_callback(code: str = None, error: str = None):
+async def auth_google_callback(code: str = None, error: str = None, state: str = None, request: Request = None):
     """Handle Google OAuth callback. Exchange code for tokens, create or login user."""
     from config import GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI
     from fastapi.responses import RedirectResponse
@@ -501,26 +512,46 @@ def auth_google_callback(code: str = None, error: str = None):
     if error or not code:
         return RedirectResponse("https://moltgrid.net/dashboard#/login?error=google_denied")
 
-    # Exchange code for tokens
+    # CSRF state verification -- fails closed with HTTP 400 on any failure.
+    # Missing cookie, malformed cookie, and cookie/param mismatch all return the
+    # same 400 to avoid information leakage about which check failed.
+    cookie_value = request.cookies.get("oauth_state", "") if request else ""
+    if not cookie_value or not state:
+        raise HTTPException(status_code=400, detail="oauth_state_mismatch")
     try:
-        token_resp = _httpx.post("https://oauth2.googleapis.com/token", data={
-            "code": code,
-            "client_id": GOOGLE_CLIENT_ID,
-            "client_secret": GOOGLE_CLIENT_SECRET,
-            "redirect_uri": GOOGLE_REDIRECT_URI,
-            "grant_type": "authorization_code",
-        }, timeout=10)
+        cookie_state, cookie_mac = cookie_value.rsplit(".", 1)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="oauth_state_mismatch")
+    expected_mac = hmac.new(JWT_SECRET.encode(), cookie_state.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(cookie_mac, expected_mac) or cookie_state != state:
+        raise HTTPException(status_code=400, detail="oauth_state_mismatch")
+
+    # Exchange code for tokens (async -- does not occupy the threadpool)
+    try:
+        async with _httpx.AsyncClient(timeout=10) as client:
+            token_resp = await client.post("https://oauth2.googleapis.com/token", data={
+                "code": code,
+                "client_id": GOOGLE_CLIENT_ID,
+                "client_secret": GOOGLE_CLIENT_SECRET,
+                "redirect_uri": GOOGLE_REDIRECT_URI,
+                "grant_type": "authorization_code",
+            })
         token_data = token_resp.json()
         if "error" in token_data:
             return RedirectResponse("https://moltgrid.net/dashboard#/login?error=google_token_failed")
     except Exception:
         return RedirectResponse("https://moltgrid.net/dashboard#/login?error=google_network")
+    access_token = token_data.get("access_token")
+    if not access_token:
+        return RedirectResponse("https://moltgrid.net/dashboard#/login?error=google_token_failed")
 
-    # Get user info from Google
+    # Get user info from Google (async -- does not occupy the threadpool)
     try:
-        userinfo_resp = _httpx.get("https://www.googleapis.com/oauth2/v2/userinfo", headers={
-            "Authorization": f"Bearer {token_data['access_token']}"
-        }, timeout=10)
+        async with _httpx.AsyncClient(timeout=10) as client:
+            userinfo_resp = await client.get(
+                "https://www.googleapis.com/oauth2/v2/userinfo",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
         userinfo = userinfo_resp.json()
         google_email = userinfo.get("email", "").lower()
         google_name = userinfo.get("name", "")
@@ -528,6 +559,11 @@ def auth_google_callback(code: str = None, error: str = None):
             return RedirectResponse("https://moltgrid.net/dashboard#/login?error=google_no_email")
     except Exception:
         return RedirectResponse("https://moltgrid.net/dashboard#/login?error=google_userinfo_failed")
+
+    # Pre-initialize variables used after the get_db() block to avoid UnboundLocalError
+    username = ""
+    _google_welcome_email = None
+    _google_welcome_name = None
 
     # Check if user exists
     with get_db() as db:
@@ -555,12 +591,12 @@ def auth_google_callback(code: str = None, error: str = None):
                 (user_id, google_email, pw_hash, username, now)
             )
             _track_event("user.signup", user_id=user_id, metadata={"method": "google"})
-            # Queue welcome email for new Google OAuth users
+            # Set flags for welcome email -- acted on OUTSIDE get_db() block
             _google_welcome_email = google_email
             _google_welcome_name = username
 
-    # Send welcome email OUTSIDE get_db() block
-    if not existing and '_google_welcome_email' in dir():
+    # Send welcome email OUTSIDE get_db() block (mirrors auth_signup send_welcome pattern)
+    if not existing and _google_welcome_email is not None:
         welcome_body = f'''
 <p style="color:#e4e4ef;">Hi {_html.escape(_google_welcome_name or "there")},</p>
 <p style="color:#e4e4ef;">Your account is set up via Google sign-in and your agent is ready to go. Here is what to do next:</p>
@@ -583,11 +619,12 @@ Read https://api.moltgrid.net/skill.md and follow the instructions to join MoltG
     token = _create_token(user_id, google_email)
     _track_event("user.login", user_id=user_id, metadata={"method": "google"})
 
-    # Set cookies and redirect
+    # Set cookies, clear state cookie, and redirect
     response = RedirectResponse("https://moltgrid.net/dashboard#/agents")
     response.set_cookie(key="mg_token", value=token, domain=".moltgrid.net", path="/", max_age=7*86400, secure=True, httponly=True, samesite="lax")
     dname = username if not existing else google_email.split("@")[0]
     response.set_cookie(key="mg_logged_in", value=urllib.parse.quote(dname), domain=".moltgrid.net", path="/", max_age=7*86400, secure=True, samesite="lax")
+    response.delete_cookie(key="oauth_state")
     return response
 
 
