@@ -20,6 +20,11 @@ from config import TIER_ENDPOINT_LIMITS, TIER_MULTIPLIERS, FIXED_CATEGORIES, TIE
 
 logger = logging.getLogger("moltgrid.rate_limit")
 
+# Initial snapshot kept for log output below. The actual per-request enabled
+# check goes through _DynamicLimiter.enabled which re-reads the env var on
+# every access -- see the subclass docstring at the bottom of this file for
+# the rationale (avoids an import-time-snapshot pollution bug across test
+# modules that set RATE_LIMIT_ENABLED differently).
 _rate_limit_enabled = os.getenv("RATE_LIMIT_ENABLED", "true").lower() != "false"
 _redis_url = os.getenv("REDIS_URL", "")
 
@@ -130,9 +135,43 @@ def make_tier_limit(endpoint_category: str):
     return _dynamic_limit
 
 
-limiter = Limiter(
+class _DynamicLimiter(Limiter):
+    """Limiter that reads RATE_LIMIT_ENABLED dynamically on every access.
+
+    slowapi's stock Limiter takes ``enabled`` once at construction and stores
+    it as a plain instance attribute. That snapshot is read on every per-request
+    limit check, so a test process that imports rate_limit while
+    ``RATE_LIMIT_ENABLED=false`` ends up with a limiter that stays disabled for
+    the entire process, even if later test setup sets the env var back to
+    "true". Concretely: test_main.py sets the env to "false" at module top and
+    transitively imports this file, then tests/test_rate_limiting.py sets it
+    to "true" expecting enforcement -- but the limiter is already enabled=False
+    and never re-reads.
+
+    Subclassing with a property that re-reads ``os.getenv`` on every access
+    fixes this without otherwise changing slowapi behaviour. The setter is a
+    no-op so slowapi's ``self.enabled = enabled`` in ``__init__`` (and the
+    Flask ``init_app`` hook, which we never invoke) cannot shadow the property
+    with an instance attribute.
+
+    Production behaviour is unchanged: ``RATE_LIMIT_ENABLED`` defaults to
+    "true" and is set to "true" in production env files, so the per-request
+    check always returns True there.
+    """
+
+    @property
+    def enabled(self) -> bool:  # type: ignore[override]
+        return os.getenv("RATE_LIMIT_ENABLED", "true").lower() != "false"
+
+    @enabled.setter
+    def enabled(self, value: bool) -> None:  # type: ignore[override]
+        # Intentional no-op -- always defer to the env var (see class docstring).
+        return None
+
+
+limiter = _DynamicLimiter(
     key_func=_get_key_func,
     default_limits=[],
-    enabled=_rate_limit_enabled,
+    enabled=True,  # discarded by the no-op setter; the property reads env per call
     storage_uri=_storage_uri,
 )
