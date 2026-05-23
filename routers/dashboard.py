@@ -184,21 +184,54 @@ def user_list_agents(request: Request, user_id: str = Depends(get_user_id)):
             (user_id,),
         ).fetchall()
 
+        # BACK-05: batched IN lookups replace 3-per-agent N+1 queries.
+        # Build the agent_id list from the outer SELECT, then run 3 batched
+        # IN aggregates to get the sets of agent IDs that have queue / dlq /
+        # scheduled_tasks rows. The onboarding-progress arithmetic below is
+        # byte-identical to the pre-refactor formula -- only the SOURCE of
+        # has_queue / has_dlq / has_sched changes from per-row COUNT to
+        # set-membership.
+        agent_ids = [r["agent_id"] for r in rows]
+        if not agent_ids:
+            return {"agents": [], "count": 0}
+
+        placeholders = ",".join("?" * len(agent_ids))
+        agents_with_queue = {
+            row["agent_id"]
+            for row in db.execute(
+                f"SELECT DISTINCT agent_id FROM queue WHERE agent_id IN ({placeholders})",
+                agent_ids,
+            ).fetchall()
+        }
+        agents_with_dlq = {
+            row["agent_id"]
+            for row in db.execute(
+                f"SELECT DISTINCT agent_id FROM dead_letter WHERE agent_id IN ({placeholders})",
+                agent_ids,
+            ).fetchall()
+        }
+        agents_with_sched = {
+            row["agent_id"]
+            for row in db.execute(
+                f"SELECT DISTINCT agent_id FROM scheduled_tasks WHERE agent_id IN ({placeholders})",
+                agent_ids,
+            ).fetchall()
+        }
+
         agents = []
         for r in rows:
             d = dict(r)
-            # Compute onboarding progress (0-7) for the dashboard card
             aid = d["agent_id"]
             progress = 1  # registration is always done
             if d.get("memory_keys", 0) > 0:
                 progress += 1
             if d.get("messages_sent", 0) > 0:
                 progress += 1
-            has_queue = db.execute("SELECT COUNT(*) as c FROM queue WHERE agent_id=?", (aid,)).fetchone()["c"] > 0
-            has_dlq = db.execute("SELECT COUNT(*) as c FROM dead_letter WHERE agent_id=?", (aid,)).fetchone()["c"] > 0
+            has_queue = aid in agents_with_queue
+            has_dlq = aid in agents_with_dlq
             if has_queue or has_dlq:
                 progress += 1
-            has_sched = db.execute("SELECT COUNT(*) as c FROM scheduled_tasks WHERE agent_id=?", (aid,)).fetchone()["c"] > 0
+            has_sched = aid in agents_with_sched
             if has_sched or (d.get("request_count") or 0) >= 50:
                 progress += 1
             if d.get("description") is not None:
