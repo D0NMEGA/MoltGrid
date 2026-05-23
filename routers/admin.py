@@ -386,22 +386,48 @@ def admin_queue(request: Request,
 
 @router.get("/admin/api/webhooks", tags=["Admin"])
 @limiter.limit(make_tier_limit("admin"))
-def admin_webhooks(request: Request, _: bool = Depends(_verify_admin_session)):
+def admin_webhooks(request: Request,
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    _: bool = Depends(_verify_admin_session),
+):
     """Browse all registered webhooks."""
     with get_db() as db:
-        rows = db.execute("SELECT * FROM webhooks ORDER BY created_at DESC").fetchall()
-    return {"webhooks": [{**dict(r), "event_types": json.loads(r["event_types"])} for r in rows], "total": len(rows)}
+        rows = db.execute(
+            "SELECT * FROM webhooks ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (limit, offset),
+        ).fetchall()
+        total = db.execute("SELECT COUNT(*) as c FROM webhooks").fetchone()["c"]
+    return {
+        "webhooks": [{**dict(r), "event_types": json.loads(r["event_types"])} for r in rows],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
 
 @router.get("/admin/api/schedules", tags=["Admin"])
 @limiter.limit(make_tier_limit("admin"))
-def admin_schedules(request: Request, _: bool = Depends(_verify_admin_session)):
+def admin_schedules(request: Request,
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    _: bool = Depends(_verify_admin_session),
+):
     """Browse all scheduled tasks."""
     with get_db() as db:
-        rows = db.execute("SELECT * FROM scheduled_tasks ORDER BY created_at DESC").fetchall()
+        rows = db.execute(
+            "SELECT * FROM scheduled_tasks ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (limit, offset),
+        ).fetchall()
+        total = db.execute("SELECT COUNT(*) as c FROM scheduled_tasks").fetchone()["c"]
     schedules = [dict(r) for r in rows]
     for s in schedules:
         s["payload"] = _decrypt(s["payload"])
-    return {"schedules": schedules, "total": len(schedules)}
+    return {
+        "schedules": schedules,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
 
 @router.get("/admin/api/shared-memory", tags=["Admin"])
 @limiter.limit(make_tier_limit("admin"))
