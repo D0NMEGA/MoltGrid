@@ -7,6 +7,13 @@ import os
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+# Test-required env vars MUST be set before any import that transitively reaches
+# config.py (which captures env values at import time). pytest loads this
+# conftest.py before any test module in tests/, so this is the earliest reliable
+# place to set them for tests in this directory. test_main.py sets the same
+# vars at its own module top.
+os.environ.setdefault("ADMIN_PASSWORD_HASH", "$2b$12$test_hash_for_ci")
+
 import sqlite3
 import uuid
 from datetime import datetime, timezone
