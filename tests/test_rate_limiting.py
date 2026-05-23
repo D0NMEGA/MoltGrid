@@ -15,7 +15,10 @@ import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ["MOLTGRID_DB"] = "test_rate_limiting.db"
 os.environ["TURNSTILE_SECRET_KEY"] = ""
-os.environ["RATE_LIMIT_ENABLED"] = "true"   # ENABLED -- unlike other test files
+# RATE_LIMIT_ENABLED is set inside fresh_db so it is scoped per-test and does
+# not leak into the rest of the pytest session (the limiter now reads it
+# dynamically via _DynamicLimiter, so a module-top mutation here would
+# silently enable rate limiting in every test file that runs after).
 os.environ["REDIS_URL"] = ""                 # Force in-memory storage
 
 import asyncio
@@ -34,9 +37,14 @@ client = TestClient(app, raise_server_exceptions=False)
 
 @pytest.fixture(autouse=True)
 def fresh_db(tmp_path, monkeypatch):
-    """Wipe and re-init the SQLite DB before every test."""
+    """Wipe and re-init the SQLite DB before every test, scoped to this test."""
     db_path = str(tmp_path / "test_rate.db")
     monkeypatch.setenv("MOLTGRID_DB", db_path)
+    # Enable rate limiting per-test (scoped via monkeypatch). Other test files
+    # set RATE_LIMIT_ENABLED=false at their module top; the _DynamicLimiter
+    # reads the env on every request, so leaving this at module top here would
+    # leak "true" into every test that runs after this module is collected.
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
     import db as db_module
     monkeypatch.setattr(db_module, "DB_PATH", db_path)
     monkeypatch.setattr(db_module, "_sqlite_pool", None)
