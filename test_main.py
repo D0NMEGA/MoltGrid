@@ -19,6 +19,9 @@ from fastapi import HTTPException
 os.environ["MOLTGRID_DB"] = "test_moltgrid.db"
 os.environ["TURNSTILE_SECRET_KEY"] = ""
 os.environ["RATE_LIMIT_ENABLED"] = "false"
+# Match CI -- without this, admin_login returns 503 ("Admin not configured")
+# before reaching its wrong-password 401 branch, breaking SEC2-04 tests locally.
+os.environ.setdefault("ADMIN_PASSWORD_HASH", "$2b$12$test_hash_for_ci")
 
 from fastapi.testclient import TestClient
 from main import app, init_db, DB_PATH, _ws_connections, _run_scheduler_tick, _run_liveness_check, _run_webhook_delivery_tick
