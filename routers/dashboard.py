@@ -570,13 +570,35 @@ def user_messages_list(request: Request, agent_id: str, offset: int = 0, limit: 
         else:
             cond = "(from_agent = ? OR to_agent = ?)"; params = [agent_id, agent_id]
         total = db.execute(f"SELECT COUNT(*) as c FROM relay WHERE {cond}", params).fetchone()["c"]
-        rows = db.execute(f"SELECT message_id, from_agent, to_agent, channel, created_at FROM relay WHERE {cond} ORDER BY created_at DESC LIMIT ? OFFSET ?", params + [limit, offset]).fetchall()
+        rows = db.execute(
+            f"SELECT message_id, from_agent, to_agent, channel, created_at "
+            f"FROM relay WHERE {cond} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            params + [limit, offset]
+        ).fetchall()
+        rows = [dict(r) for r in rows]
+
+        # BACK-05: batched name lookup replaces 2-per-message N+1.
+        # Collect the union of from/to agent IDs, fetch all names in ONE query.
+        # Fallback rule preserved: if the agent row is missing OR name is NULL,
+        # the displayed name is the agent_id itself.
+        aid_set = {r["from_agent"] for r in rows} | {r["to_agent"] for r in rows}
+        if aid_set:
+            aid_list = list(aid_set)
+            ph = ",".join("?" * len(aid_list))
+            name_rows = db.execute(
+                f"SELECT agent_id, name FROM agents WHERE agent_id IN ({ph})",
+                aid_list,
+            ).fetchall()
+            # `(r["name"] or r["agent_id"])` collapses NULL/empty name to the agent_id
+            name_by_id = {r["agent_id"]: (r["name"] or r["agent_id"]) for r in name_rows}
+        else:
+            name_by_id = {}
+
         result = []
-        for r in rows:
-            d = dict(r)
-            for col, aid in [("from_name", d["from_agent"]), ("to_name", d["to_agent"])]:
-                a = db.execute("SELECT name FROM agents WHERE agent_id=?", (aid,)).fetchone()
-                d[col] = a["name"] if a and a["name"] else aid
+        for d in rows:
+            # `.get(aid, aid)` collapses missing rows (deleted agents) to the agent_id
+            d["from_name"] = name_by_id.get(d["from_agent"], d["from_agent"])
+            d["to_name"] = name_by_id.get(d["to_agent"], d["to_agent"])
             result.append(d)
     return {"messages": result, "total": total, "offset": offset, "limit": limit}
 
