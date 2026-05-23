@@ -3884,15 +3884,13 @@ class TestTierRateLimits:
             dn = email.split("@")[0].replace(".", "_").replace("-", "_")[:30]
             r = client.post("/v1/auth/signup", json={"email": email, "password": "Pass1234!", "display_name": dn})
         token = r.json().get("token", "")
-        # Set subscription tier directly in DB for test
-        import sqlite3, os as _os
-        db_path = _os.environ.get("MOLTGRID_DB", "moltgrid.db")
-        conn = sqlite3.connect(db_path)
-        user_row = conn.execute("SELECT user_id FROM users WHERE email = ?", (email,)).fetchone()
-        if user_row:
-            conn.execute("UPDATE users SET subscription_tier = ? WHERE user_id = ?", (tier, user_row[0]))
-            conn.commit()
-        conn.close()
+        # Set subscription tier via the app's get_db() so the connection tracks
+        # the app's actual DB regardless of MOLTGRID_DB env-var mutations from
+        # other test modules' module-level setup (pre-existing test-isolation hazard).
+        with db_module.get_db() as conn:
+            user_row = conn.execute("SELECT user_id FROM users WHERE email = ?", (email,)).fetchone()
+            if user_row:
+                conn.execute("UPDATE users SET subscription_tier = ? WHERE user_id = ?", (tier, user_row[0]))
         with patch("main._queue_email"):
             r2 = client.post("/v1/register", json={"name": "rlagent"}, headers={"Authorization": f"Bearer {token}"})
         return r2.json().get("api_key", "badkey")
