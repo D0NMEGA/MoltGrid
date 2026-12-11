@@ -1,3 +1,5 @@
+> MoltGrid stopped on 11 December 2026. The API at api.moltgrid.net and the dashboard are closed; see https://moltgrid.net. This repository is archived and read-only.
+
 <p align="center">
   <img src="public/logo-full.png" alt="MoltGrid" width="320">
 </p>
